@@ -44,10 +44,8 @@ jobs:
               print("Normalized", path)
           PY
 
-      - name: Install build tools
-        run: |
-          brew install xcodegen qemu
-          rustup target add aarch64-apple-ios
+      - name: Install Rust iOS target
+        run: rustup target add aarch64-apple-ios
 
       - name: Stage prebuilt native libraries and guest assets from Husk 3.5 release
         run: |
@@ -57,7 +55,7 @@ jobs:
           APP="/tmp/husk-3.5/Payload/Husk.app"
 
           mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib \
-                   build/android-system build/java-runtime \
+                   build/android-system build/java-runtime build/seeds \
                    guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios \
                    src/app/Frameworks/Kernarium
 
@@ -82,8 +80,22 @@ jobs:
           cp "$APP/vmlinuz-virt" "$APP/initramfs-virt" guests/phase0/
           cp "$APP"/pc-bios/* third_party/build/qemu-10.0.12-utm/pc-bios/
           bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+          cp "$APP/lineage-efi-vars-seed.fd" "$APP/lineage-vdb-seed.qcow2" build/seeds/
           rsync -a "$APP/android-system/" build/android-system/
           rsync -a "$APP/java-runtime/" build/java-runtime/
+
+          SEEDS_DIR="$PWD/build/seeds"
+          cat <<EOF | sudo tee /usr/local/bin/qemu-img >/dev/null
+          #!/bin/sh
+          out="\$4"
+          size="\$5"
+          case "\$size" in
+            64M) cp "$SEEDS_DIR/lineage-efi-vars-seed.fd" "\$out" ;;
+            16G) cp "$SEEDS_DIR/lineage-vdb-seed.qcow2" "\$out" ;;
+            *) echo "unexpected qemu-img args: \$*" >&2; exit 1 ;;
+          esac
+          EOF
+          sudo chmod +x /usr/local/bin/qemu-img
 
           rm -rf /tmp/Husk-3.5.ipa /tmp/husk-3.5
 
