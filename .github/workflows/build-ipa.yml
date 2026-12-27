@@ -12,16 +12,16 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: xcode-27
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode 27 and show disk space
+      - name: Select Xcode 26+ and show disk space
         run: |
           ls -d /Applications/Xcode*.app || true
-          XCODE_APP="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          XCODE_APP="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$XCODE_APP" ]; then
             echo "Selecting $XCODE_APP"
             sudo xcode-select -s "$XCODE_APP/Contents/Developer"
@@ -29,6 +29,20 @@ jobs:
           xcodebuild -version
           swift --version
           df -h
+
+      - name: Normalize StikJIT swiftinterface for Xcode 26 Swift compiler
+        run: |
+          python3 - <<'PY'
+          import glob, re
+          pattern = "src/app/Frameworks/StikJIT.xcframework/**/Modules/StikJIT.swiftmodule/*.swiftinterface"
+          for path in glob.glob(pattern, recursive=True):
+              text = open(path, encoding="utf-8").read()
+              text = text.replace("StikJIT::StikJIT.StikJIT::", "")
+              text = text.replace("StikJIT::", "")
+              text = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)::", r"\1.", text)
+              open(path, "w", encoding="utf-8").write(text)
+              print("Normalized", path)
+          PY
 
       - name: Install build tools
         run: |
