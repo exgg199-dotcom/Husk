@@ -1,0 +1,107 @@
+name: Build Husk IPA
+
+on:
+  push:
+    branches:
+      - fix/play-store-and-apk-install
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and disk space
+        run: |
+          xcodebuild -version
+          df -h
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen qemu
+          rustup target add aarch64-apple-ios
+
+      - name: Stage prebuilt native libraries and guest assets from Husk 3.5 release
+        run: |
+          set -euo pipefail
+          curl -fSL -o /tmp/Husk-3.5.ipa https://github.com/Leviidev/Husk/releases/download/3.5/Husk.ipa
+          unzip -q /tmp/Husk-3.5.ipa -d /tmp/husk-3.5
+          APP="/tmp/husk-3.5/Payload/Husk.app"
+
+          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib \
+                   build/android-system build/java-runtime \
+                   guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios \
+                   src/app/Frameworks/Kernarium
+
+          cp "$APP/Frameworks/libqemu-aarch64-softmmu.dylib" build/ios-arm64/lib/
+          cp "$APP/Frameworks/libhuskps4.dylib" build/ios-arm64/lib/
+          cp "$APP/Frameworks/libANGLE-shared.dylib" build/ios-arm64/sysroot/lib/
+
+          rm -rf "$APP/Frameworks/MoltenVK.framework/_CodeSignature"
+          xcodebuild -create-xcframework \
+            -framework "$APP/Frameworks/MoltenVK.framework" \
+            -output build/ios-arm64/lib/MoltenVK.xcframework
+
+          for fw in "$APP"/Frameworks/*.framework; do
+            name="$(basename "$fw")"
+            case "$name" in
+              StikJIT.framework|MoltenVK.framework) continue ;;
+            esac
+            rm -rf "$fw/_CodeSignature"
+            ditto "$fw" "src/app/Frameworks/Kernarium/$name"
+          done
+
+          cp "$APP/vmlinuz-virt" "$APP/initramfs-virt" guests/phase0/
+          cp "$APP"/pc-bios/* third_party/build/qemu-10.0.12-utm/pc-bios/
+          bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+          rsync -a "$APP/android-system/" build/android-system/
+          rsync -a "$APP/java-runtime/" build/java-runtime/
+
+          rm -rf /tmp/Husk-3.5.ipa /tmp/husk-3.5
+
+      - name: Build on-device pairing library (Rust)
+        run: ./scripts/build_rppairing_ios.sh
+
+      - name: Build and package Husk.ipa
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if ! ./scripts/package_ipa.sh build/Husk.ipa; then
+            echo "=== Tail of Xcode build log ==="
+            tail -n 200 /tmp/husk_ipa/build.log || true
+            exit 1
+          fi
+          ls -lh build/Husk.ipa
+
+      - name: Upload Husk.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Husk-ipa
+          path: build/Husk.ipa
+          retention-days: 30
+
+      - name: Publish Husk.ipa release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="husk-3.5-fix"
+          TITLE="Husk 3.5 (Play Store & APK Install Fix)"
+          NOTES="Built from commit ${GITHUB_SHA::7} on branch ${GITHUB_REF_NAME}. Includes Play Store 5% stall fix and APK import/install fixes for iPhone SE 2 / iOS 27.2."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/Husk.ipa --clobber
+            gh release edit "$TAG" --notes "$NOTES" --target "${GITHUB_SHA}"
+          else
+            gh release create "$TAG" build/Husk.ipa \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "${GITHUB_SHA}" \
+              --prerelease
+          fi
