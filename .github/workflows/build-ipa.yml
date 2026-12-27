@@ -28,6 +28,7 @@ jobs:
           fi
           xcodebuild -version
           swift --version
+          xcodebuild -downloadComponent MetalToolchain
           df -h
 
       - name: Normalize StikJIT swiftinterface for Xcode 26 Swift compiler
