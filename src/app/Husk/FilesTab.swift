@@ -42,6 +42,7 @@ struct DirectoryView: View {
     @State private var failure: String?
     @State private var importing = false
     @State private var showImportSheet = false
+    @State private var pendingImport = false
     @State private var installing: AndroidHost.GuestEntry?
 
     var body: some View {
@@ -79,8 +80,13 @@ struct DirectoryView: View {
                 Button { showImportSheet = true } label: { Label("Import", systemImage: "plus") }
             }
         }
-        .sheet(isPresented: $showImportSheet) {
-            ImportSheet(destination: path) { showImportSheet = false; importing = true }
+        .sheet(isPresented: $showImportSheet, onDismiss: {
+            if pendingImport {
+                pendingImport = false
+                importing = true
+            }
+        }) {
+            ImportSheet(destination: path) { pendingImport = true; showImportSheet = false }
                 .huskDetents([.height(340)])
         }
         .huskFilePicker(isPresented: $importing) { urls in

@@ -15,9 +15,30 @@ import UniformTypeIdentifiers
 /// rediscovered feature by feature.
 @MainActor
 enum HuskTop {
-    static func present(_ controller: UIViewController, animated: Bool = true) {
+    static func present(_ controller: UIViewController, animated: Bool = true, retries: Int = 15) {
         guard let presenter = self.controller() else {
             HuskLog.log("ui", "nothing to present \(type(of: controller)) from")
+            return
+        }
+        // If a sheet or picker is still dismissing (or presenting), UIKit drops a new present() silently.
+        // Wait for the transition coordinator or retry shortly until the presenter is free.
+        let busy = presenter.presentedViewController != nil
+            || presenter.isBeingPresented
+            || presenter.isBeingDismissed
+            || presenter.transitionCoordinator != nil
+        if busy && retries > 0 {
+            if let coordinator = presenter.transitionCoordinator {
+                HuskLog.log("ui", "deferring \(type(of: controller)) until \(type(of: presenter)) finishes transitioning")
+                coordinator.animate(alongsideTransition: nil) { _ in
+                    DispatchQueue.main.async {
+                        self.present(controller, animated: animated, retries: retries - 1)
+                    }
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.present(controller, animated: animated, retries: retries - 1)
+                }
+            }
             return
         }
         HuskLog.log("ui", "presenting \(type(of: controller)) from \(type(of: presenter))")

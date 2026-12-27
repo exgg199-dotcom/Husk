@@ -153,9 +153,12 @@ enum BundleUnpacker {
             var left = compressed
             while left > 0 {
                 let chunk = Int(min(left, 4 << 20))
-                guard let data = try file.read(upToCount: chunk), !data.isEmpty else { throw Failure.notAZip }
-                if let inflate { try inflate.write(data) } else { try out.write(contentsOf: data) }
-                left -= UInt64(data.count)
+                let readCount: UInt64 = try autoreleasepool {
+                    guard let data = try file.read(upToCount: chunk), !data.isEmpty else { throw Failure.notAZip }
+                    if let inflate { try inflate.write(data) } else { try out.write(contentsOf: data) }
+                    return UInt64(data.count)
+                }
+                left -= readCount
             }
             try inflate?.finalize()
             if method == 8, let written = try? out.offset(), written != uncompressed {

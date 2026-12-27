@@ -241,7 +241,7 @@ struct ContentView: View {
         .sheet(isPresented: rootSheet($router.showFiles)) { FilesTab() }
         .sheet(isPresented: rootSheet($router.showDownloads)) { DownloadsTab() }
         .sheet(isPresented: rootSheet($router.showProfile)) { ProfileView() }
-        .sheet(isPresented: rootSheet($router.showImport)) { ImportView() }
+        .sheet(isPresented: rootSheet($router.showImport), onDismiss: { router.runPendingImportPick() }) { ImportView() }
         // A folder's name, asked for from a Library item's long press.
         .libraryFolderNaming()
         .task { await Account.shared.refresh() }
@@ -254,13 +254,6 @@ struct ContentView: View {
         } message: {
             let n = showcase.updates.count
             Text("Metadata for \(n) of your app\(n == 1 ? "" : "s") has been updated. Would you like to download the updates?")
-        }
-        // An APK shared to Husk: where does it go? While a screen opened from an icon
-        // is up, that screen asks: this one's view is behind it.
-        .sheet(isPresented: Binding(get: { !incoming.waiting.isEmpty && springboard.surface == nil },
-                                    set: { if !$0 { incoming.discard() } })) {
-            IncomingChooser()
-                .huskDetents([.medium], dragIndicator: true)
         }
         // APKs meant for Android wait until it can take them.
         .onChange(of: host.isReady) { ready in
@@ -419,10 +412,11 @@ struct ContentView: View {
     /// The handoff for a translation-layer game is the page's own start
     /// (`GamePage.play`): a launch splash that stays up until the game's surface is
     /// ready belongs there, between this zoom and the game's first frame.
-    /// A sheet the root only presents when the home screen is the top level: a
-    /// surface presented on the window takes these over.
+    /// A sheet the root only presents when no SpringboardRouteHost surface is covering it
+    /// (`.husk` reveals the root tab UI itself and does not mount a route host).
     private func rootSheet(_ flag: Binding<Bool>) -> Binding<Bool> {
-        Binding(get: { flag.wrappedValue && springboard.surface == nil }, set: { flag.wrappedValue = $0 })
+        let rootInFront = springboard.surface == nil || springboard.surface == .husk
+        return Binding(get: { flag.wrappedValue && rootInFront }, set: { flag.wrappedValue = $0 })
     }
 
     private func transition(to surface: SpringboardState.Surface?) {

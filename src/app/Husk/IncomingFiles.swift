@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// APKs handed to Husk from another app: the share sheet's "Husk" (or "Copy to Husk"), or "Open in Husk" from Files.
@@ -31,13 +32,27 @@ final class IncomingFiles: ObservableObject {
 
     static let extensions: Set<String> = ["apk", "xapk", "apkm", "apks", "obb"]
 
+    /// Safari on iOS sometimes appends ".zip" to downloaded APKs/bundles (e.g. game.apk.zip).
+    /// Recognise those and strip the trailing ".zip" when staging them into Husk.
+    nonisolated static func normalizedName(for url: URL) -> (name: String, ext: String) {
+        let raw = url.lastPathComponent
+        let lower = raw.lowercased()
+        for ext in ["apk", "xapk", "apkm", "apks"] {
+            if lower.hasSuffix(".\(ext).zip") {
+                return (String(raw.dropLast(4)), ext)
+            }
+        }
+        return (raw, url.pathExtension.lowercased())
+    }
+
     /// Copies under way, said in one line while they last.
     @Published private(set) var preparing: String?
 
     /// A URL iOS opened Husk with. Anything that is not an APK or a bundle of them is left alone (husk:// links are not files).
     func receive(_ url: URL) {
         if url.isFileURL, url.pathExtension.lowercased() == "pkg" { installPS4Packages([url]); return }
-        guard url.isFileURL, Self.extensions.contains(url.pathExtension.lowercased()) else { return }
+        let ext = Self.normalizedName(for: url).ext
+        guard url.isFileURL, Self.extensions.contains(ext) else { return }
         take([url]) { copies in
             self.gathering += copies
             // The pieces of a split set arrive one after another: ask once they have all come.
@@ -47,12 +62,13 @@ final class IncomingFiles: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.waiting += self.gathering
                 self.gathering = []
+                IncomingChooserPresenter.shared.showIfNeeded()
             }
         }
     }
 
-    /// Files picked inside Husk: all at once, so they are one question.
-    func receive(_ urls: [URL]) {
+    /// Files picked inside Husk (or downloaded from the Store): all at once, so they are one question.
+    func receive(_ urls: [URL], move: Bool = false) {
         // A PS4 game is a folder (eboot.bin and sce_sys/): it goes to the PS4 library, not to Android.
         let ps4 = urls.filter(Self.isPS4GameFolder)
         if !ps4.isEmpty { importPS4(ps4) }
@@ -60,16 +76,24 @@ final class IncomingFiles: ObservableObject {
         let packages = urls.filter { $0.pathExtension.lowercased() == "pkg" }
             + urls.filter { !Self.isPS4GameFolder($0) }.flatMap(Self.packages(in:))
         if !packages.isEmpty { installPS4Packages(packages) }
-        let wanted = urls.filter { Self.extensions.contains($0.pathExtension.lowercased()) }
-        let skipped = urls.filter { !Self.extensions.contains($0.pathExtension.lowercased()) }
+        let wanted = urls.filter { Self.extensions.contains(Self.normalizedName(for: $0).ext) }
+        let skipped = urls.filter { !Self.extensions.contains(Self.normalizedName(for: $0).ext) }
         HuskLog.log("ui", "incoming: \(urls.count) picked, \(wanted.count) to ask about"
             + (skipped.isEmpty ? "" : ", left alone: " + skipped.map(\.lastPathComponent).joined(separator: ", "))
             + (ps4.isEmpty ? "" : "; \(ps4.count) PS4 game folder(s)") + (packages.isEmpty ? "" : "; \(packages.count) package(s)"))
         guard !wanted.isEmpty else {
             HuskLog.log("ui", "incoming: nothing among these is an APK, a bundle, or an OBB")
+            if ps4.isEmpty && packages.isEmpty && !urls.isEmpty {
+                AndroidHost.shared.say("Unsupported file",
+                                       "Choose an .apk, .xapk, .apkm, .apks, .obb, or PS4 game.",
+                                       good: false)
+            }
             return
         }
-        take(wanted) { self.waiting += $0 }
+        take(wanted, move: move) { copies in
+            self.waiting += copies
+            IncomingChooserPresenter.shared.showIfNeeded()
+        }
     }
 
     /// An extracted PS4 game: a folder with eboot.bin, or with sce_sys/param.sfo.
@@ -192,31 +216,72 @@ final class IncomingFiles: ObservableObject {
         }
     }
 
-    /// Copy files to Husk's own folder, off the main thread -- a game can be gigabytes -- then hand back the copies.
-    private func take(_ urls: [URL], then: @escaping @MainActor ([URL]) -> Void) {
+    /// Copy (or move) files to Husk's own folder, off the main thread -- a game can be gigabytes -- then hand back the copies.
+    private func take(_ urls: [URL], move: Bool = false, then: @escaping @MainActor ([URL]) -> Void) {
         preparing = urls.count == 1 ? "Preparing \(urls[0].lastPathComponent)…" : "Preparing \(urls.count) files…"
+        // Claim security-scoped access synchronously on the main actor before leaving the picker callback.
+        let accessed: [(url: URL, scoped: Bool)] = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
         Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
             var copies: [URL] = []
-            for url in urls {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var failed: [(String, String)] = []
+            var stagingDirsToClean: Set<URL> = []
+            for item in accessed {
+                let url = item.url
+                defer { if item.scoped { url.stopAccessingSecurityScopedResource() } }
+                let normalized = Self.normalizedName(for: url).name
                 let dir = Self.folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let copy = dir.appendingPathComponent(url.lastPathComponent)
+                let copy = dir.appendingPathComponent(normalized)
                 do {
-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    try FileManager.default.copyItem(at: url, to: copy)
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    if move {
+                        let parent = url.deletingLastPathComponent()
+                        do {
+                            try fm.moveItem(at: url, to: copy)
+                        } catch {
+                            try fm.copyItem(at: url, to: copy)
+                            try? fm.removeItem(at: url)
+                        }
+                        if parent.lastPathComponent.hasPrefix("PlayDownload_") {
+                            stagingDirsToClean.insert(parent)
+                        }
+                    } else {
+                        // Coordinate reading so files backed by iCloud Drive or other File Providers
+                        // are downloaded and materialized before copying.
+                        var coordError: NSError?
+                        var copyError: Error?
+                        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { readable in
+                            do {
+                                try fm.copyItem(at: readable, to: copy)
+                            } catch {
+                                copyError = error
+                            }
+                        }
+                        if let err = coordError ?? copyError { throw err }
+                    }
                     copies.append(copy)
                     // iOS's own copy (Documents/Inbox) is no use once Husk has one.
-                    if url.path.contains("/Documents/Inbox/") { try? FileManager.default.removeItem(at: url) }
-                    HuskLog.log("ui", "took in \(url.lastPathComponent)")
+                    if url.path.contains("/Documents/Inbox/") { try? fm.removeItem(at: url) }
+                    HuskLog.log("ui", "took in \(normalized)")
                 } catch {
+                    try? fm.removeItem(at: dir)
+                    failed.append((url.lastPathComponent, error.localizedDescription))
                     HuskLog.log("ui", "could not take in \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            for staging in stagingDirsToClean {
+                if ((try? fm.contentsOfDirectory(atPath: staging.path)) ?? []).isEmpty {
+                    try? fm.removeItem(at: staging)
                 }
             }
             await MainActor.run {
                 self.preparing = nil
                 HuskLog.log("ui", "took in \(copies.count) of \(urls.count)")
-                if !copies.isEmpty { then(copies) }
+                if !copies.isEmpty {
+                    then(copies)
+                } else if let first = failed.first {
+                    AndroidHost.shared.say("Could not open \(first.0)", first.1, good: false)
+                }
             }
         }
     }
@@ -225,6 +290,7 @@ final class IncomingFiles: ObservableObject {
     func sendToTranslationLayer() {
         let urls = waiting
         waiting = []
+        IncomingChooserPresenter.shared.dismiss()
         guard !urls.isEmpty else {
             HuskLog.log("ui", "choice: translation layer, but nothing is waiting")
             return
@@ -238,6 +304,7 @@ final class IncomingFiles: ObservableObject {
     func sendToAndroid() {
         let urls = waiting
         waiting = []
+        IncomingChooserPresenter.shared.dismiss()
         guard !urls.isEmpty else {
             HuskLog.log("ui", "choice: Android, but nothing is waiting")
             return
@@ -268,6 +335,46 @@ final class IncomingFiles: ObservableObject {
         if !waiting.isEmpty { HuskLog.log("ui", "discarded \(waiting.map(\.lastPathComponent))") }
         for url in waiting { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         waiting = []
+        IncomingChooserPresenter.shared.dismiss()
+    }
+}
+
+/// Presents `IncomingChooser` from whichever view controller is currently in front (via `HuskTop`),
+/// so it still appears over Store detail sheets, Downloads, or Springboard routes instead of being
+/// dropped by SwiftUI/UIKit sheet collisions.
+@MainActor
+private final class IncomingChooserPresenter: NSObject, UIAdaptivePresentationControllerDelegate {
+    static let shared = IncomingChooserPresenter()
+    private weak var controller: UIViewController?
+
+    func showIfNeeded() {
+        guard !IncomingFiles.shared.waiting.isEmpty else { return }
+        if let existing = controller, !existing.isBeingDismissed {
+            return
+        }
+        let host = UIHostingController(rootView: IncomingChooser())
+        host.modalPresentationStyle = .pageSheet
+        if let sheet = host.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+            sheet.prefersScrollingExpandsWhenScrolledToEdge = true
+        }
+        host.presentationController?.delegate = self
+        controller = host
+        HuskTop.present(host)
+    }
+
+    func dismiss() {
+        guard let host = controller else { return }
+        controller = nil
+        if host.presentingViewController != nil, !host.isBeingDismissed {
+            host.dismiss(animated: true)
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        controller = nil
+        IncomingFiles.shared.discard()
     }
 }
 
@@ -283,26 +390,31 @@ struct IncomingChooser: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Add to Husk").font(.title2.weight(.bold))
-                Text(title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Add to Husk").font(.title2.weight(.bold))
+                    Text(title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                }
 
-            choice(icon: "bolt.fill", title: "Translation Layer",
-                   detail: "Runs the game directly on your iPhone, without starting Android. Best for games.") {
-                incoming.sendToTranslationLayer()
-            }
-            choice(icon: "apps.iphone", title: "Android",
-                   detail: androidDetail) {
-                incoming.sendToAndroid()
-            }
+                choice(icon: "bolt.fill", title: "Translation Layer",
+                       detail: "Runs the game directly on your iPhone, without starting Android. Best for games.") {
+                    incoming.sendToTranslationLayer()
+                }
+                choice(icon: "apps.iphone", title: "Android",
+                       detail: androidDetail) {
+                    incoming.sendToAndroid()
+                }
 
-            Button("Cancel", role: .cancel) { incoming.discard() }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 2)
+                Button("Cancel", role: .cancel) { incoming.discard() }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 2)
+            }
+            .padding(22)
         }
-        .padding(22)
+        .onAppear {
+            if incoming.waiting.isEmpty { IncomingChooserPresenter.shared.dismiss() }
+        }
     }
 
     private var androidDetail: String {

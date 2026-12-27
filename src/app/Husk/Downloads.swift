@@ -647,7 +647,14 @@ final class BackgroundDownloadDelegate: NSObject, URLSessionDownloadDelegate {
                 guard let out = try? FileHandle(forWritingTo: part), let inp = try? FileHandle(forReadingFrom: location) else { throw CocoaError(.fileWriteUnknown) }
                 try out.truncate(atOffset: UInt64(tag.offset))
                 try out.seekToEnd()
-                while let chunk = try inp.read(upToCount: 8 << 20), !chunk.isEmpty { try out.write(contentsOf: chunk) }
+                while true {
+                    let more: Bool = try autoreleasepool {
+                        guard let chunk = try inp.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
+                        try out.write(contentsOf: chunk)
+                        return true
+                    }
+                    if !more { break }
+                }
                 try out.close(); try inp.close()
             } else if status == 200 || (status == 206 && tag.offset == 0) {
                 try? fm.removeItem(at: part)

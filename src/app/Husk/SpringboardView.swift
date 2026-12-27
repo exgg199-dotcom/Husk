@@ -770,7 +770,6 @@ enum ScreenInsets {
 struct SpringboardRoute: View {
     let surface: SpringboardState.Surface
     @ObservedObject private var router = Router.shared
-    @ObservedObject private var incoming = IncomingFiles.shared
     @ObservedObject private var apps = TranslationLayerStore.shared
     @ObservedObject private var jit = JITCoordinator.shared
 
@@ -797,17 +796,10 @@ struct SpringboardRoute: View {
         .sheet(isPresented: $router.showFiles) { FilesTab() }
         .sheet(isPresented: $router.showDownloads) { DownloadsTab() }
         .sheet(isPresented: $router.showProfile) { ProfileView() }
-        .sheet(isPresented: $router.showImport) { ImportView() }
+        .sheet(isPresented: $router.showImport, onDismiss: { router.runPendingImportPick() }) { ImportView() }
         // Turning JIT on is the one thing that cannot wait for the home screen: with
         // the root's copy stood down, the walkthrough presents from this screen.
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
-        // Where a picked or shared APK goes. A sheet asked for by the root would be
-        // asked for by a view this screen covers, so this screen asks instead.
-        .sheet(isPresented: Binding(get: { !incoming.waiting.isEmpty },
-                                    set: { if !$0 { incoming.discard() } })) {
-            IncomingChooser()
-                .huskDetents([.medium], dragIndicator: true)
-        }
     }
 }
 

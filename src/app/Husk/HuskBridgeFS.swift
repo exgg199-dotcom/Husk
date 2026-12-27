@@ -1614,16 +1614,34 @@ final class AndroidHost: ObservableObject {
                                    : "\(apks.count) APKs (\(first.lastPathComponent))"
         busy = "Installing \(name)…"
         Task.detached { [weak self] in
-            // /data/local/tmp is the one directory the shell user owns outright,
-            // and the one pm will read an APK from.
-            let remotes = (0..<apks.count).map { "/data/local/tmp/husk-install-\($0).apk" }
-            let remote = remotes[0]
+            let fm = FileManager.default
+            let unpackDir = fm.temporaryDirectory.appendingPathComponent("husk-android-bundle-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: unpackDir) }
             do {
-                // A file handed over by the document picker lives outside the
-                // sandbox and is unreadable until this is claimed.
-                let scoped = first.startAccessingSecurityScopedResource()
-                defer { if scoped { first.stopAccessingSecurityScopedResource() } }
-                let apk = first
+                // Unpack any .xapk/.apkm/.apks bundles into individual APKs so pm install-multiple can install them.
+                var resolved: [URL] = []
+                for url in apks {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if BundleUnpacker.extensions.contains(url.pathExtension.lowercased()) {
+                        let sub = unpackDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                        try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+                        let names = try BundleUnpacker.unpack(url, into: sub)
+                        for n in names where n.lowercased().hasSuffix(".apk") {
+                            resolved.append(sub.appendingPathComponent(n))
+                        }
+                    } else {
+                        resolved.append(url)
+                    }
+                }
+                guard !resolved.isEmpty else {
+                    throw BridgeError.io("no APK files were found to install")
+                }
+
+                // /data/local/tmp is the one directory the shell user owns outright,
+                // and the one pm will read an APK from.
+                let remotes = (0..<resolved.count).map { "/data/local/tmp/husk-install-\($0).apk" }
+                let remote = remotes[0]
 
                 // Check before the transfer, not after. Copying an APK into the
                 // guest takes minutes on an emulated disk, and discovering at
@@ -1651,11 +1669,11 @@ final class AndroidHost: ObservableObject {
                 }
 
                 var expected = 0
-                for (i, url) in apks.enumerated() {
-                    let scopedOne = i == 0 ? false : url.startAccessingSecurityScopedResource()
+                for (i, url) in resolved.enumerated() {
+                    let scopedOne = url.startAccessingSecurityScopedResource()
                     defer { if scopedOne { url.stopAccessingSecurityScopedResource() } }
-                    let label = apks.count == 1 ? name
-                        : "\(url.lastPathComponent) (\(i + 1)/\(apks.count))"
+                    let label = resolved.count == 1 ? name
+                        : "\(url.lastPathComponent) (\(i + 1)/\(resolved.count))"
                     try GuestBridge.shared.push(url, to: remotes[i]) { p in
                         Task { @MainActor in
                             self?.busy = "Copying \(label) — \(Int(p * 100))%"
@@ -1685,7 +1703,7 @@ final class AndroidHost: ObservableObject {
                 let installBudget: TimeInterval = expected > 50 << 20 ? 2400 : 600
                 // install-multiple for a split set, which has to be handed over
                 // as one transaction: the base APK alone carries no native code.
-                let command = apks.count == 1
+                let command = resolved.count == 1
                     ? "pm install -r -t \(remote)"
                     : "pm install-multiple -r -t \(remotes.joined(separator: " "))"
                 let out = try GuestBridge.shared.shell(command, timeout: installBudget)

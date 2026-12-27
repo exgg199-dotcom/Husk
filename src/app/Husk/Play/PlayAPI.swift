@@ -8,7 +8,11 @@ import Foundation
 /// Written for Husk from how those requests look on the wire; it shares no code with any other client.
 struct PlayError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let isSessionExpired: Bool
+    init(_ message: String, sessionExpired: Bool = false) {
+        self.message = message
+        self.isSessionExpired = sessionExpired
+    }
     var errorDescription: String? { message }
 }
 
@@ -277,7 +281,7 @@ enum PlayAPI {
         let (data, response) = try await urlSession.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let wrapper = ProtoMessage(data)
-        if status == 401 { throw PlayError("Google Play's session has ended; signing in again.") }
+        if status == 401 { throw PlayError("Google Play's session has ended; signing in again.", sessionExpired: true) }
         guard status == 200 else {
             let message = wrapper.message(5)?.string(1) ?? "HTTP \(status)"    // ServerCommands.displayErrorMessage
             throw PlayError("Google Play said no: \(message)")
@@ -758,6 +762,8 @@ enum PlayAPI {
             throw PlayError("Google Play reported app is incompatible with this device profile (status 2).")
         } else if status == 3 {
             throw PlayError("App requires purchase or license before download.")
+        } else if status != 1 {
+            throw PlayError("Google Play refused the download (status \(status)).")
         }
 
         guard let deliveryDataMsg = delivResp?.message(2) else {
@@ -823,14 +829,18 @@ enum PlayAPI {
         stagingDirectory: URL? = nil,
         progress: (@MainActor (Double) -> Void)? = nil
     ) async throws -> [URL] {
+        await progress?(0.02)
         // Purchase first to obtain delivery token, then request delivery
         var dtok: String? = nil
         do {
             dtok = try await purchase(packageName: packageName, versionCode: versionCode, session: session)
+        } catch let err as PlayError where err.isSessionExpired {
+            throw err
         } catch {
             // Ignore if purchase fails or already owned
         }
         let deliveryData = try await delivery(packageName: packageName, versionCode: versionCode, deliveryToken: dtok, session: session)
+        await progress?(0.05)
 
         var downloadsToMake: [(name: String, url: String, size: Int64)] = []
         if let base = deliveryData.downloadUrl {
@@ -848,36 +858,66 @@ enum PlayAPI {
             throw PlayError("No download URLs available for \(packageName).")
         }
 
-        let totalExpectedBytes = downloadsToMake.reduce(Int64(0)) { $0 + max(0, $1.size) }
         // stagingDirectory: a folder on the destination's disk (the Mac downloader's games go to an external one; the temporary
         // folder is always on the internal disk)
         let tempDir = (stagingDirectory ?? FileManager.default.temporaryDirectory).appendingPathComponent("PlayDownload_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         var downloadedFiles: [URL] = []
-        var totalBytesWritten: Int64 = 0
+        var knownSizes = downloadsToMake.map { max(Int64(0), $0.size) }
+        var completedBytes: Int64 = 0
+        let fileCount = downloadsToMake.count
 
-        for item in downloadsToMake {
-            guard let dlURL = URL(string: item.url) else { continue }
-            var req = URLRequest(url: dlURL)
-            req.setValue(PlayDevice.finskyUserAgent, forHTTPHeaderField: "User-Agent")
-            if let c = deliveryData.downloadAuthCookie {
-                req.setValue("\(c.name)=\(c.value)", forHTTPHeaderField: "Cookie")
-            }
+        do {
+            for (idx, item) in downloadsToMake.enumerated() {
+                try Task.checkCancellation()
+                guard let dlURL = URL(string: item.url) else { continue }
+                var req = URLRequest(url: dlURL)
+                req.setValue(PlayDevice.finskyUserAgent, forHTTPHeaderField: "User-Agent")
+                if let c = deliveryData.downloadAuthCookie {
+                    req.setValue("\(c.name)=\(c.value)", forHTTPHeaderField: "Cookie")
+                }
 
-            let fileDest = tempDir.appendingPathComponent(item.name)
-            let status = try await FileStreamer.download(req, to: fileDest)
-            guard status == 200 else {
-                try? FileManager.default.removeItem(at: fileDest)
-                throw PlayError("Failed to download \(item.name) (HTTP \(status))")
-            }
-            downloadedFiles.append(fileDest)
+                let fileDest = tempDir.appendingPathComponent(item.name)
+                let priorBytes = completedBytes
+                let otherExpected = knownSizes.enumerated().reduce(Int64(0)) { acc, pair in
+                    pair.offset == idx ? acc : acc + pair.element
+                }
+                let itemSize = max(Int64(0), item.size)
 
-            totalBytesWritten += item.size
-            if totalExpectedBytes > 0 {
-                let frac = min(1.0, Double(totalBytesWritten) / Double(totalExpectedBytes))
-                await progress?(frac)
+                let status = try await FileStreamer.download(req, to: fileDest) { received, expected in
+                    guard let progress else { return }
+                    let currentExpected = max(itemSize, expected, received)
+                    let total = otherExpected + currentExpected
+                    let rawFrac: Double
+                    if total > 0 {
+                        rawFrac = min(1.0, Double(priorBytes + received) / Double(total))
+                    } else {
+                        let part = expected > 0 ? min(1.0, Double(received) / Double(expected)) : 0.5
+                        rawFrac = (Double(idx) + part) / Double(max(1, fileCount))
+                    }
+                    let uiFrac = min(0.99, 0.05 + 0.94 * rawFrac)
+                    Task { @MainActor in progress(uiFrac) }
+                }
+                guard status == 200 else {
+                    try? FileManager.default.removeItem(at: fileDest)
+                    throw PlayError("Failed to download \(item.name) (HTTP \(status))")
+                }
+                downloadedFiles.append(fileDest)
+
+                let diskSize = ((try? FileManager.default.attributesOfItem(atPath: fileDest.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                let actualSize = max(itemSize, diskSize)
+                knownSizes[idx] = actualSize
+                completedBytes += actualSize
+                let totalExpected = knownSizes.reduce(Int64(0), +)
+                let rawFrac = totalExpected > 0
+                    ? min(1.0, Double(completedBytes) / Double(totalExpected))
+                    : Double(idx + 1) / Double(max(1, fileCount))
+                await progress?(min(0.99, 0.05 + 0.94 * rawFrac))
             }
+        } catch {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw error
         }
 
         await progress?(1.0)
@@ -891,28 +931,66 @@ enum PlayAPI {
 /// folder and then move it: twice the space at the peak, and on the internal disk whatever the destination (the Mac downloader's
 /// games go to an external one).
 private final class FileStreamer: NSObject, URLSessionDataDelegate {
+    private let lock = NSLock()
     private let handle: FileHandle
+    private let cookieHeader: String?
+    private let userAgent: String?
+    private let onProgress: ((Int64, Int64) -> Void)?
     private var status = 0
+    private var expectedLength: Int64 = 0
+    private var writtenBytes: Int64 = 0
+    private var lastReport = Date.distantPast
     private var failure: Error?
+    private var cancelled = false
+    private var finished = false
+    private var task: URLSessionDataTask?
     private var continuation: CheckedContinuation<Int, Error>?
 
-    private init(handle: FileHandle) { self.handle = handle }
+    private init(
+        handle: FileHandle,
+        cookieHeader: String?,
+        userAgent: String?,
+        onProgress: ((Int64, Int64) -> Void)?
+    ) {
+        self.handle = handle
+        self.cookieHeader = cookieHeader
+        self.userAgent = userAgent
+        self.onProgress = onProgress
+    }
 
-    static func download(_ request: URLRequest, to destination: URL) async throws -> Int {
+    static func download(
+        _ request: URLRequest,
+        to destination: URL,
+        onProgress: ((Int64, Int64) -> Void)? = nil
+    ) async throws -> Int {
+        try Task.checkCancellation()
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destination)
-        let streamer = FileStreamer(handle: handle)
-        let session = URLSession(configuration: .default, delegate: streamer, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate(); try? handle.close() }
+        let streamer = FileStreamer(
+            handle: handle,
+            cookieHeader: request.value(forHTTPHeaderField: "Cookie"),
+            userAgent: request.value(forHTTPHeaderField: "User-Agent"),
+            onProgress: onProgress
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 3600
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config, delegate: streamer, delegateQueue: nil)
+        defer {
+            session.finishTasksAndInvalidate()
+            try? handle.close()
+        }
         do {
             // Cancelling the download's Task (the Store's stop button) cancels the transfer
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    streamer.continuation = continuation
-                    session.dataTask(with: request).resume()
+                    streamer.start(task: session.dataTask(with: request), continuation: continuation)
                 }
             } onCancel: {
-                session.invalidateAndCancel()
+                streamer.cancel(session: session)
             }
         } catch {
             try? FileManager.default.removeItem(at: destination)
@@ -920,23 +998,122 @@ private final class FileStreamer: NSObject, URLSessionDataDelegate {
         }
     }
 
+    private func start(task: URLSessionDataTask, continuation: CheckedContinuation<Int, Error>) {
+        lock.lock()
+        if cancelled || finished {
+            finished = true
+            lock.unlock()
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.task = task
+        self.continuation = continuation
+        lock.unlock()
+        task.resume()
+    }
+
+    private func cancel(session: URLSession) {
+        lock.lock()
+        cancelled = true
+        let activeTask = task
+        let pending = continuation
+        continuation = nil
+        finished = true
+        lock.unlock()
+        activeTask?.cancel()
+        session.invalidateAndCancel()
+        pending?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        var redirected = request
+        if let ua = userAgent, redirected.value(forHTTPHeaderField: "User-Agent") == nil {
+            redirected.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if let cookie = cookieHeader,
+           redirected.value(forHTTPHeaderField: "Cookie") == nil,
+           let host = redirected.url?.host?.lowercased(),
+           host.hasSuffix(".google.com") || host.hasSuffix(".googleapis.com")
+            || host.hasSuffix(".gvt1.com") || host.hasSuffix(".googleusercontent.com") {
+            redirected.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(redirected)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        completionHandler(status == 200 ? .allow : .cancel)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let expected = max(Int64(0), response.expectedContentLength)
+        lock.lock()
+        status = code
+        expectedLength = expected
+        lock.unlock()
+        if code == 200 {
+            onProgress?(0, expected)
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard failure == nil else { return }
-        do { try handle.write(contentsOf: data) } catch { failure = error; dataTask.cancel() }
+        lock.lock()
+        let stop = failure != nil || cancelled
+        lock.unlock()
+        guard !stop else { return }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            lock.lock()
+            failure = error
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        let now = Date()
+        var report: (Int64, Int64)? = nil
+        lock.lock()
+        writtenBytes += Int64(data.count)
+        if now.timeIntervalSince(lastReport) >= 0.15 {
+            lastReport = now
+            report = (writtenBytes, expectedLength)
+        }
+        lock.unlock()
+        if let (written, expected) = report {
+            onProgress?(written, expected)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        try? handle.synchronize()
+        lock.lock()
         let c = continuation
         continuation = nil
-        if let failure { c?.resume(throwing: failure) }
-        else if status != 200 { c?.resume(returning: status) }
-        else if let error { c?.resume(throwing: error) }
-        else { c?.resume(returning: status) }
+        finished = true
+        let f = failure
+        let st = status
+        let exp = expectedLength
+        let written = writtenBytes
+        let wasCancelled = cancelled
+        lock.unlock()
+        guard let c else { return }
+        if wasCancelled {
+            c.resume(throwing: CancellationError())
+        } else if let f {
+            c.resume(throwing: f)
+        } else if st != 0 && st != 200 {
+            c.resume(returning: st)
+        } else if let error {
+            c.resume(throwing: error)
+        } else if st == 200 && exp > 0 && written < exp {
+            c.resume(throwing: PlayError("Download stopped early (\(written) of \(exp) bytes)."))
+        } else {
+            onProgress?(written, exp)
+            c.resume(returning: st)
+        }
     }
 }

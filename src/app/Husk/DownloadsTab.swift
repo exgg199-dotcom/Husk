@@ -15,7 +15,7 @@ struct DownloadsTab: View {
             HuskPageList {
                 updatesSection
                 Section {
-                    if downloads.jobs.isEmpty {
+                    if downloads.jobs.isEmpty && store.downloadProgress.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("No downloads").font(.headline)
                             Text("Add a link to an APK or a file, or the address a computer gives you when it shares a folder.")
@@ -24,12 +24,13 @@ struct DownloadsTab: View {
                         .padding(.vertical, 6)
                     }
                     ForEach(store.downloadProgress.keys.sorted(), id: \.self) { pkg in
+                        let progress = store.downloadProgress[pkg] ?? 0
                         HStack(spacing: 10) {
                             Image(systemName: "bag.fill").foregroundStyle(Color.accentColor)
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(store.downloadTitles[pkg] ?? pkg).font(.headline).lineLimit(1)
-                                ProgressView(value: store.downloadProgress[pkg] ?? 0)
-                                Text("From the Store").font(.caption).foregroundStyle(.secondary)
+                                ProgressView(value: progress)
+                                Text("From the Store · \(Int(progress * 100))%").font(.caption).foregroundStyle(.secondary)
                             }
                             Button(role: .destructive) { store.cancelDownload(pkg) } label: {
                                 Image(systemName: "xmark.circle.fill").font(.title2)

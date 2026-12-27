@@ -285,13 +285,17 @@ final class TranslationLayerStore: ObservableObject {
         return after.subtracting(before).first
     }
 
+    /// Queued adds that arrived while another APK was still being unpacked/scanned.
+    private var pendingAdds: [(urls: [URL], move: Bool)] = []
+
     func add(_ urls: [URL], move: Bool = false) {
         guard !urls.isEmpty else {
             HuskLog.log("tl", "add: nothing to add")
             return
         }
         guard busy == nil else {
-            HuskLog.log("tl", "add: refused, already \(busy ?? "") for \(urls.map(\.lastPathComponent))")
+            HuskLog.log("tl", "add: queueing \(urls.map(\.lastPathComponent)) while \(busy ?? "")")
+            pendingAdds.append((urls, move))
             return
         }
         let root = TranslationLayer.root
@@ -300,6 +304,7 @@ final class TranslationLayerStore: ObservableObject {
             + "writable=\(FileManager.default.isWritableFile(atPath: root.path)))")
         busy = urls.count == 1 ? "Adding \(urls[0].lastPathComponent)…"
                                : "Adding \(urls.count) APKs…"
+        let beforeIDs = Set(apps.map(\.id))
         Task.detached(priority: .userInitiated) {
             let failure = Self.ingest(urls, move: move)
             let folders = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
@@ -312,7 +317,17 @@ final class TranslationLayerStore: ObservableObject {
                 self.lastError = failure
                 self.reload()
                 HuskLog.log("tl", "store now holds \(self.apps.count) app(s): \(self.apps.map(\.label))")
-                if failure == nil, move { self.adoptDroppedAPKs() }      // the next one waiting, if several were put there
+                if let failure {
+                    AndroidHost.shared.say("Could not add app", failure, good: false)
+                } else if let added = self.apps.first(where: { !beforeIDs.contains($0.id) }) {
+                    AndroidHost.shared.say("Added \(added.label)", "Ready in your library.")
+                }
+                if !self.pendingAdds.isEmpty {
+                    let next = self.pendingAdds.removeFirst()
+                    self.add(next.urls, move: next.move)
+                } else if failure == nil, move {
+                    self.adoptDroppedAPKs()      // the next one waiting, if several were put there
+                }
             }
         }
     }
@@ -387,17 +402,22 @@ final class TranslationLayerStore: ObservableObject {
         let fm = FileManager.default
         let dir = TranslationLayer.root.appendingPathComponent(UUID().uuidString,
                                                                isDirectory: true)
+        var parentsToClean: Set<URL> = []
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             for url in urls {
                 // Security-scoped: the picker's URL is only readable inside this pair.
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let parent = url.deletingLastPathComponent()
                 // A bundle (.xapk, .apkm, .apks) is a zip of an app's APKs: take them out, and do not keep the bundle itself.
                 if BundleUnpacker.extensions.contains(url.pathExtension.lowercased()) {
                     let names = try BundleUnpacker.unpack(url, into: dir)
                     HuskLog.log("tl", "unpacked \(url.lastPathComponent): \(names.joined(separator: ", "))")
-                    if move { try? fm.removeItem(at: url) }
+                    if move {
+                        try? fm.removeItem(at: url)
+                        if parent.path.hasPrefix(IncomingFiles.folder.path) { parentsToClean.insert(parent) }
+                    }
                     continue
                 }
                 var name = url.lastPathComponent
@@ -408,7 +428,13 @@ final class TranslationLayerStore: ObservableObject {
                 if isOBB { try fm.createDirectory(at: dir.appendingPathComponent("obb"), withIntermediateDirectories: true) }
                 let dest = isOBB ? dir.appendingPathComponent("obb").appendingPathComponent(name) : dir.appendingPathComponent(name)
                 if move {
-                    try fm.moveItem(at: url, to: dest)
+                    do {
+                        try fm.moveItem(at: url, to: dest)
+                    } catch {
+                        try fm.copyItem(at: url, to: dest)
+                        try? fm.removeItem(at: url)
+                    }
+                    if parent.path.hasPrefix(IncomingFiles.folder.path) { parentsToClean.insert(parent) }
                 } else {
                     // Coordinated, so a file that lives in iCloud and is not on the phone yet is downloaded first
                     // (a plain copy of it fails, or finds nothing).
@@ -425,10 +451,20 @@ final class TranslationLayerStore: ObservableObject {
             HuskLog.log("tl", "FAILED to add: \(error.localizedDescription)")
             return "Husk could not copy it: \(error.localizedDescription)"
         }
+        for parent in parentsToClean {
+            if ((try? fm.contentsOfDirectory(atPath: parent.path)) ?? []).isEmpty {
+                try? fm.removeItem(at: parent)
+            }
+        }
 
         let apks = orderedAPKs(((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
             .filter { $0.lowercased().hasSuffix(".apk") }
             .map { dir.appendingPathComponent($0).path })
+        guard !apks.isEmpty else {
+            try? fm.removeItem(at: dir)
+            HuskLog.log("tl", "FAILED to add: no APK files found")
+            return "No APK file was found in what you picked."
+        }
         describe(apks, into: dir)
         let json = scan(apks)
         try? Data(json.utf8).write(to: dir.appendingPathComponent("report.json"))

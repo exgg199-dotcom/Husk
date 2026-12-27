@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 import Combine
+import UIKit
 
 /// Manages Google Play authentication, session persistence, searching, browsing, and downloads.
 @MainActor
@@ -26,6 +27,24 @@ final class PlayStoreManager: ObservableObject {
     // Running downloads by package, so the Store can stop them; their titles for the Downloads list
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     @Published private(set) var downloadTitles: [String: String] = [:]
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func beginBackgroundKeepAlive() {
+        guard bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "Play Store download") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.bgTask != .invalid else { return }
+                UIApplication.shared.endBackgroundTask(self.bgTask)
+                self.bgTask = .invalid
+            }
+        }
+    }
+
+    private func endBackgroundKeepAliveIfIdle() {
+        guard installingPackages.isEmpty, bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+    }
 
     /// Stops a running download; it ends without an error message.
     func cancelDownload(_ pkg: String) {
@@ -34,6 +53,7 @@ final class PlayStoreManager: ObservableObject {
         downloadProgress.removeValue(forKey: pkg)
         installingPackages.remove(pkg)
         downloadTitles.removeValue(forKey: pkg)
+        endBackgroundKeepAliveIfIdle()
         HuskLog.log("store", "Cancelled the download of \(pkg)")
     }
 
@@ -140,27 +160,34 @@ final class PlayStoreManager: ObservableObject {
 
     /// Refresh Play Store bearer token if needed
     func refreshSessionIfNeeded() async {
-        guard var s = session else { return }
+        if await refreshToken() != nil {
+            await loadBrowseApps()
+        }
+    }
+
+    /// Renews the bearer token (or Aurora guest session) and saves it, returning the refreshed session.
+    private func refreshToken() async -> PlaySession? {
+        guard var s = session else { return nil }
         if s.isAnonymous {
-            // Refresh anonymous guest token from dispenser
             do {
                 let fresh = try await PlayAPI.fetchAuroraGuestSession()
                 saveSession(fresh)
-                await loadBrowseApps()
+                return fresh
             } catch {
                 errorMessage = error.localizedDescription
                 HuskLog.log("store", "Failed to refresh Aurora guest token: \(error.localizedDescription)")
+                return nil
             }
-            return
         }
-        guard !s.aasToken.isEmpty else { return }
+        guard !s.aasToken.isEmpty else { return nil }
         do {
             let bearer = try await PlayAPI.playToken(s)
             s.bearer = bearer
             saveSession(s)
-            await loadBrowseApps()
+            return s
         } catch {
             HuskLog.log("store", "Failed to refresh Play token: \(error.localizedDescription)")
+            return nil
         }
     }
 
@@ -207,51 +234,78 @@ final class PlayStoreManager: ObservableObject {
     // MARK: - Download & Install Flow
 
     func downloadAndInstall(app: PlayAPI.PlayApp) {
-        guard let s = session else { return }
+        guard let initialSession = session else { return }
         let pkg = app.id
         guard downloadProgress[pkg] == nil else { return }
 
-        downloadProgress[pkg] = 0.05
+        downloadProgress[pkg] = 0.02
         installingPackages.insert(pkg)
         downloadTitles[pkg] = app.title
+        beginBackgroundKeepAlive()
 
         downloadTasks[pkg] = Task {
+            defer { self.endBackgroundKeepAliveIfIdle() }
             do {
-                // If versionCode is 0, fetch details first to get current versionCode
-                var versionCode = app.versionCode
-                if versionCode == 0 {
-                    if let fresh = try? await PlayAPI.details(packageName: pkg, session: s), fresh.versionCode > 0 {
-                        versionCode = fresh.versionCode
-                    } else {
-                        versionCode = 1
+                var currentSession = self.session ?? initialSession
+                var downloadedFiles: [URL] = []
+
+                for attempt in 0..<2 {
+                    do {
+                        // If versionCode is 0, fetch details first to get current versionCode
+                        var versionCode = app.versionCode
+                        if versionCode == 0 {
+                            do {
+                                if let fresh = try await PlayAPI.details(packageName: pkg, session: currentSession), fresh.versionCode > 0 {
+                                    versionCode = fresh.versionCode
+                                } else {
+                                    versionCode = 1
+                                }
+                            } catch let err as PlayError where err.isSessionExpired {
+                                throw err
+                            } catch {
+                                versionCode = 1
+                            }
+                        }
+
+                        HuskLog.log("store", "Starting download for \(pkg) (vc: \(versionCode), attempt: \(attempt + 1))")
+                        downloadedFiles = try await PlayAPI.downloadApp(
+                            packageName: pkg,
+                            versionCode: versionCode,
+                            session: currentSession
+                        ) { [weak self] p in
+                            guard let self, self.installingPackages.contains(pkg) else { return }
+                            self.downloadProgress[pkg] = max(self.downloadProgress[pkg] ?? 0, p)
+                        }
+                        break
+                    } catch let err as PlayError where err.isSessionExpired && attempt == 0 {
+                        HuskLog.log("store", "Session expired during download of \(pkg); refreshing token and retrying")
+                        if let refreshed = await self.refreshToken() {
+                            currentSession = refreshed
+                            if self.installingPackages.contains(pkg) { self.downloadProgress[pkg] = 0.02 }
+                            continue
+                        }
+                        throw err
                     }
                 }
 
-                HuskLog.log("store", "Starting download for \(pkg) (vc: \(versionCode))")
-                let files = try await PlayAPI.downloadApp(
-                    packageName: pkg,
-                    versionCode: versionCode,
-                    session: s
-                ) { [weak self] p in
-                    self?.downloadProgress[pkg] = p
-                }
-
                 try Task.checkCancellation()
-                HuskLog.log("store", "Downloaded \(files.count) files for \(pkg), handing to IncomingFiles")
+                HuskLog.log("store", "Downloaded \(downloadedFiles.count) files for \(pkg), handing to IncomingFiles")
                 self.downloadProgress.removeValue(forKey: pkg)
                 self.installingPackages.remove(pkg)
                 self.downloadTasks[pkg] = nil
                 self.downloadTitles.removeValue(forKey: pkg)
 
-                // Hand to Husk's IncomingFiles flow, which automatically presents IncomingChooser!
-                IncomingFiles.shared.receive(files)
+                // Move rather than copy: avoids duplicating large games on limited storage and cleans up temp staging.
+                IncomingFiles.shared.receive(downloadedFiles, move: true)
             } catch {
                 self.downloadProgress.removeValue(forKey: pkg)
                 self.installingPackages.remove(pkg)
                 self.downloadTasks[pkg] = nil
                 self.downloadTitles.removeValue(forKey: pkg)
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-                self.errorMessage = "Failed to download \(app.title): \(error.localizedDescription)"
+                let msg = "Failed to download \(app.title): \(error.localizedDescription)"
+                self.errorMessage = msg
+                AndroidHost.shared.say("Download failed", msg, good: false)
                 HuskLog.log("store", "Download error for \(pkg): \(error.localizedDescription)")
             }
         }

@@ -38,6 +38,8 @@ enum LibraryRoute: Hashable {
     @Published var showProfile = false
     /// Import APK: pick a file, or get one from a link or the Store.
     @Published var showImport = false
+    /// Set by ImportView before dismissing so the file picker opens cleanly after the sheet animation completes.
+    var pendingImportPick = false
     /// A game link (husk://game/<package>) for something not added yet: the Store opens its page.
     @Published var storePackage: String?
     /// Android's storage, as a sheet over whatever is showing.
@@ -88,6 +90,13 @@ enum LibraryRoute: Hashable {
     func addSomething() {
         // .folder too: a PS4 game is an extracted folder
         HuskFilePicker.present(types: [.item, .folder]) { urls in IncomingFiles.shared.receive(urls) }
+    }
+
+    /// Called when the ImportView sheet finishes dismissing.
+    func runPendingImportPick() {
+        guard pendingImportPick else { return }
+        pendingImportPick = false
+        addSomething()
     }
 }
 
