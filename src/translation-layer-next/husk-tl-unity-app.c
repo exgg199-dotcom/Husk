@@ -345,7 +345,7 @@ static void *launch_thread(void *arg)
         tl_log_line("java: starting %s as %s, %dx%d (runtime %s)", A.apk, A.package, A.width, A.height, g_java_root);
         ok = false;
         if (g_java_root[0]) {
-            pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+            pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, tl_mm_address_space_short() ? (32u << 20) : (64u << 20));
             pthread_t t;
             if (pthread_create(&t, &at, java_boot, &ok) == 0) pthread_join(t, NULL);
             pthread_attr_destroy(&at);

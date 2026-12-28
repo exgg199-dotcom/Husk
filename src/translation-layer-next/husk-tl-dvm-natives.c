@@ -17,6 +17,7 @@
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
+#include "husk-tl-ld.h"
 #include <strings.h>
 
 static jvalue J(int64_t v) { jvalue r; r.j = v; return r; }
@@ -822,10 +823,17 @@ NAT(Thread_nativeCreate)
     pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t th;
-    /* 32 MiB of stack for deep interpreted calls, but that is address space, and an install without extended virtual addressing has
-       only a few GiB (Flutter's heap reservation and TikTok's many threads used it up: OutOfMemoryError: pthread_create). When it is
-       refused, a smaller stack, and the same for the threads after it; dvm_call's overflow check goes by the thread's real stack. */
-    static _Atomic size_t stack = 32u << 20;
+    /* 32 MiB of stack for deep interpreted calls when address space is plentiful. On sideloaded iOS without the
+       extended-virtual-addressing entitlement, starting at 32 MiB exhausts the entire ~8.5 GiB VA budget before
+       pthread_create first fails (e.g. Unity 6 + ad SDKs spawning dozens of worker threads), causing malloc/calloc
+       NULL dereferences across threads. Start at 4 MiB there and halve on refusal. */
+    static _Atomic size_t stack = 0;
+    size_t cur = atomic_load(&stack);
+    if (cur == 0) {
+        size_t initial = tl_mm_address_space_short() ? (4u << 20) : (32u << 20);
+        if (atomic_compare_exchange_strong(&stack, &cur, initial) && initial != (32u << 20))
+            tl_log_line("dvm: short address space; Java worker threads start with %zu MiB stacks", initial >> 20);
+    }
     int rc;
     for (;;) {
         size_t sz = atomic_load(&stack);
@@ -833,7 +841,8 @@ NAT(Thread_nativeCreate)
         rc = pthread_create(&th, &at, thread_main, s);
         if (rc == 0 || sz <= (1u << 20)) break;
         tl_log_line("dvm: a thread with a %zu MiB stack was refused (%d); trying a smaller one", sz >> 20, rc);
-        atomic_store(&stack, sz / 4 < (1u << 20) ? (1u << 20) : sz / 4);
+        size_t next = sz / 2 < (1u << 20) ? (1u << 20) : sz / 2;
+        atomic_store(&stack, next);
     }
     pthread_attr_destroy(&at);
     if (rc != 0) { free(s); return dvm_throw("java/lang/OutOfMemoryError", "pthread_create"); }
@@ -2254,11 +2263,117 @@ NAT(System_load)
     return !tl_jni_pending();
 }
 
+/* Unity 6 runs on the Java runtime (ENGINE_JAVA), so husk-tl-unity.c's set_command_line() never runs.
+ * On sideloaded iOS without extended-virtual-addressing, Unity's Dynamic Heap reserves ~3.5 GiB of address space;
+ * passing -systemallocator through the launch intent's "unity" extra switches it to malloc, matching ENGINE_UNITY. */
+static jobj *unity_cmdline_for_short_va(jobj *cur_str)
+{
+    const char *force = getenv("TL_UNITY_SYSTEM_ALLOCATOR");
+    bool sys = force ? atoi(force) != 0 : tl_mm_address_space_short();
+    const char *extra_args = getenv("TL_UNITY_ARGS");
+    if (!sys && (!extra_args || !extra_args[0])) return cur_str;
+    const char *cur = cur_str ? tl_jni_string(cur_str) : NULL;
+    bool has_sys = cur && strstr(cur, "-systemallocator") != NULL;
+    bool add_sys = sys && !has_sys;
+    bool add_extra = extra_args && extra_args[0] && (!cur || strstr(cur, extra_args) == NULL);
+    if (!add_sys && !add_extra) return cur_str;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s%s%s%s%s",
+             (cur && cur[0]) ? cur : "",
+             (cur && cur[0]) ? " " : "",
+             add_sys ? "-systemallocator" : "",
+             (add_sys && add_extra) ? " " : "",
+             add_extra ? extra_args : "");
+    static atomic_bool logged;
+    if (!atomic_exchange(&logged, true)) {
+        tl_log_line("unity: command line \"%s\"%s", buf,
+                    sys ? " (malloc for the engine's memory: Unity's own allocators reserve more address space than there is)" : "");
+    }
+    return dvm_new_string_utf8(buf);
+}
+
+NAT(Intent_getStringExtra)
+{
+    if (!self) return npe("Intent.getStringExtra");
+    dvm_class *ic = dvm_class_of(dvm_object_class(self));
+    dvm_field *ef = ic ? dvm_find_field(ic, "extras", false) : NULL;
+    jobj *extras = ef ? dvm_slots(self)[ef->slot].l : NULL;
+    jobj *val = NULL;
+    if (extras) {
+        dvm_class *bc = dvm_class_of(dvm_object_class(extras));
+        dvm_method *gm = bc ? dvm_find_method(bc, "getString", "(Ljava/lang/String;)Ljava/lang/String;", false) : NULL;
+        if (gm) {
+            jvalue r = { 0 };
+            if (!dvm_call(gm, extras, a, &r)) return false;
+            val = r.l;
+        }
+    }
+    const char *ks = a[0].l ? tl_jni_string(a[0].l) : NULL;
+    if (ks && !strcmp(ks, "unity")) val = unity_cmdline_for_short_va(val);
+    *ret = L(val);
+    return true;
+}
+
+NAT(Intent_getExtras)
+{
+    (void)a;
+    if (!self) return npe("Intent.getExtras");
+    dvm_class *ic = dvm_class_of(dvm_object_class(self));
+    dvm_field *ef = ic ? dvm_find_field(ic, "extras", false) : NULL;
+    jobj *extras = ef ? dvm_slots(self)[ef->slot].l : NULL;
+    bool inject_unity = false;
+    if (tl_ld_find_lib("libunity.so") != NULL) {
+        dvm_field *af = ic ? dvm_find_field(ic, "action", false) : NULL;
+        jobj *act = af ? dvm_slots(self)[af->slot].l : NULL;
+        const char *as = act ? tl_jni_string(act) : NULL;
+        if (!as || !strcmp(as, "android.intent.action.MAIN")) {
+            const char *force = getenv("TL_UNITY_SYSTEM_ALLOCATOR");
+            bool sys = force ? atoi(force) != 0 : tl_mm_address_space_short();
+            const char *extra_args = getenv("TL_UNITY_ARGS");
+            inject_unity = sys || (extra_args && extra_args[0]);
+        }
+    }
+    if (!extras && !inject_unity) { *ret = L(NULL); return true; }
+    tl_jclass *bjc = dvm_class_named("android/os/Bundle");
+    dvm_class *bc = bjc ? dvm_class_of(bjc) : NULL;
+    if (!bc || !dvm_ensure_init(bc)) return false;
+    jobj *copy = dvm_new_object(bjc);
+    dvm_slots(copy);
+    if (extras) {
+        dvm_method *ctor = dvm_find_method(bc, "<init>", "(Landroid/os/Bundle;)V", false);
+        jvalue arg = L(extras), r = { 0 };
+        if (ctor && !dvm_call(ctor, copy, &arg, &r)) return false;
+    } else {
+        dvm_method *ctor = dvm_find_method(bc, "<init>", "()V", false);
+        jvalue r = { 0 };
+        if (ctor && !dvm_call(ctor, copy, NULL, &r)) return false;
+    }
+    if (inject_unity) {
+        jobj *k = dvm_new_string_utf8("unity");
+        jvalue ga[1] = { L(k) }, gr = { 0 };
+        dvm_method *gm = dvm_find_method(bc, "getString", "(Ljava/lang/String;)Ljava/lang/String;", false);
+        if (gm && !dvm_call(gm, copy, ga, &gr)) return false;
+        jobj *nv = unity_cmdline_for_short_va(gr.l);
+        if (nv != gr.l) {
+            dvm_method *pm = dvm_find_method(bc, "putString", "(Ljava/lang/String;Ljava/lang/String;)V", false);
+            jvalue pa[2] = { L(k), L(nv) }, pr = { 0 };
+            if (pm && !dvm_call(pm, copy, pa, &pr)) return false;
+        }
+    }
+    *ret = L(copy);
+    return true;
+}
+
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;
+    if (!strcmp(cls, "android/content/Intent")) {
+        if (!strcmp(name, "getStringExtra") && !strcmp(sig, "(Ljava/lang/String;)Ljava/lang/String;")) return Intent_getStringExtra;
+        if (!strcmp(name, "getExtras") && !strcmp(sig, "()Landroid/os/Bundle;")) return Intent_getExtras;
+        return NULL;
+    }
     if (strcmp(cls, "java/lang/String")) return NULL;
     if (!strcmp(name, "length") && !strcmp(sig, "()I")) return String_length;
     if (!strcmp(name, "equals") && !strcmp(sig, "(Ljava/lang/Object;)Z")) return String_equals;

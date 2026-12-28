@@ -1270,9 +1270,19 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     if (!tl_dvm_add_apk(cfg->apk_path)) return false;
     if (cfg->extra_dex && !tl_dvm_add_apk(cfg->extra_dex)) { tl_log_line("javaapp: extra test DEX did not open"); return false; }
     { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
-    { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
+    bool short_va = tl_mm_address_space_short();
+    {
+        pthread_attr_t rt;
+        pthread_attr_init(&rt);
+        pthread_attr_setstacksize(&rt, short_va ? (16u << 20) : (64u << 20));
+        A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0;
+        pthread_attr_destroy(&rt);
+    }
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, short_va ? (32u << 20) : (256u << 20));
     A.app_started = pthread_create(&A.app_thread, &at, app_main, NULL) == 0;
+    pthread_attr_destroy(&at);
     return A.app_started;
 }
 
