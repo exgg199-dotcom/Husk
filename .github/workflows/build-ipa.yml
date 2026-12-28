@@ -48,12 +48,12 @@ jobs:
       - name: Install Rust iOS target
         run: rustup target add aarch64-apple-ios
 
-      - name: Stage prebuilt native libraries and guest assets from Husk 3.5 release
+      - name: Stage prebuilt native libraries and guest assets from Husk 3.5.1 release
         run: |
           set -euo pipefail
-          curl -fSL -o /tmp/Husk-3.5.ipa https://github.com/Leviidev/Husk/releases/download/3.5/Husk.ipa
-          unzip -q /tmp/Husk-3.5.ipa -d /tmp/husk-3.5
-          APP="/tmp/husk-3.5/Payload/Husk.app"
+          curl -fSL -o /tmp/Husk-3.5.1.ipa https://github.com/Leviidev/Husk/releases/download/3.5.1/Husk.ipa
+          unzip -q /tmp/Husk-3.5.1.ipa -d /tmp/husk-3.5.1
+          APP="/tmp/husk-3.5.1/Payload/Husk.app"
 
           mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib \
                    build/android-system build/java-runtime build/seeds \
@@ -98,7 +98,7 @@ jobs:
           EOF
           sudo chmod +x /usr/local/bin/qemu-img
 
-          rm -rf /tmp/Husk-3.5.ipa /tmp/husk-3.5
+          rm -rf /tmp/Husk-3.5.1.ipa /tmp/husk-3.5.1
 
       - name: Build on-device pairing library (Rust)
         run: ./scripts/build_rppairing_ios.sh
@@ -126,9 +126,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="husk-3.5-fix"
-          TITLE="Husk 3.5 (Play Store & APK Install Fix)"
-          NOTES="Built from commit ${GITHUB_SHA::7} on branch ${GITHUB_REF_NAME}. Includes Play Store 5% stall fix and APK import/install fixes for iPhone SE 2 / iOS 27.2."
+          TAG="husk-3.5.1-fix"
+          TITLE="Husk 3.5.1 (Play Store & APK Install Fix)"
+          NOTES="Built from Husk 3.5.1 (build 151) + commit ${GITHUB_SHA::7} on branch ${GITHUB_REF_NAME}. Includes Husk 3.5.1 iOS 27 picker fixes plus Play Store 5% stall fix and APK import/install fixes for iPhone SE 2 / iOS 27.2."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" build/Husk.ipa --clobber
             gh release edit "$TAG" --notes "$NOTES" --target "${GITHUB_SHA}"
