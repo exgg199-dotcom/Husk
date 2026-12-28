@@ -6,13 +6,22 @@ on:
       - fix/play-store-and-apk-install
       - main
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-26"
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
 
 permissions:
   contents: write
 
 jobs:
   build-ipa:
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -86,7 +95,8 @@ jobs:
           rsync -a "$APP/java-runtime/" build/java-runtime/
 
           SEEDS_DIR="$PWD/build/seeds"
-          cat <<EOF | sudo tee /usr/local/bin/qemu-img >/dev/null
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat <<EOF > "$RUNNER_TEMP/bin/qemu-img"
           #!/bin/sh
           out="\$4"
           size="\$5"
@@ -96,7 +106,8 @@ jobs:
             *) echo "unexpected qemu-img args: \$*" >&2; exit 1 ;;
           esac
           EOF
-          sudo chmod +x /usr/local/bin/qemu-img
+          chmod +x "$RUNNER_TEMP/bin/qemu-img"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
           rm -rf /tmp/Husk-3.5.1.ipa /tmp/husk-3.5.1
 
