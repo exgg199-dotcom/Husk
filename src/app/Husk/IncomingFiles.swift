@@ -234,20 +234,32 @@ final class IncomingFiles: ObservableObject {
                 let copy = dir.appendingPathComponent(normalized)
                 do {
                     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                    if move {
+                    let isInboxCopy = url.path.contains("-Inbox/")
+                        || url.path.contains("/Documents/Inbox/")
+                        || url.path.contains("/se2cridFilePickerFixFolder/")
+                    if move || isInboxCopy {
                         let parent = url.deletingLastPathComponent()
                         do {
                             try fm.moveItem(at: url, to: copy)
                         } catch {
-                            try fm.copyItem(at: url, to: copy)
+                            var coordError: NSError?
+                            var copyError: Error?
+                            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { readable in
+                                do {
+                                    try fm.copyItem(at: readable, to: copy)
+                                } catch {
+                                    copyError = error
+                                }
+                            }
+                            if let err = coordError ?? copyError { throw err }
                             try? fm.removeItem(at: url)
                         }
-                        if parent.lastPathComponent.hasPrefix("PlayDownload_") {
+                        if move && parent.lastPathComponent.hasPrefix("PlayDownload_") {
                             stagingDirsToClean.insert(parent)
                         }
                     } else {
-                        // Coordinate reading so files backed by iCloud Drive or other File Providers
-                        // are downloaded and materialized before copying.
+                        // Coordinated: a security-scoped picker URL or an iCloud file is not
+                        // always readable with a plain copy (iOS 27 in particular).
                         var coordError: NSError?
                         var copyError: Error?
                         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { readable in
@@ -260,8 +272,6 @@ final class IncomingFiles: ObservableObject {
                         if let err = coordError ?? copyError { throw err }
                     }
                     copies.append(copy)
-                    // iOS's own copy (Documents/Inbox) is no use once Husk has one.
-                    if url.path.contains("/Documents/Inbox/") { try? fm.removeItem(at: url) }
                     HuskLog.log("ui", "took in \(normalized)")
                 } catch {
                     try? fm.removeItem(at: dir)
