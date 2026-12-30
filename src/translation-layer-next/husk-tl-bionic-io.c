@@ -1283,10 +1283,14 @@ void husk_prepare_compressed_heap(void)
 }
 void husk_release_unused_compressed_heap(void)
 {
+    bool released = false;
     pthread_mutex_lock(&g_compressed_heap_lock);
-    if (g_compressed_heap && vm_deallocate(mach_task_self(), g_compressed_heap, PHANTOM_HALF) == KERN_SUCCESS)
+    if (g_compressed_heap && vm_deallocate(mach_task_self(), g_compressed_heap, PHANTOM_HALF) == KERN_SUCCESS) {
         g_compressed_heap = 0;
+        released = true;
+    }
     pthread_mutex_unlock(&g_compressed_heap_lock);
+    if (released) tl_log_line("mm: released unused 4 GiB compressed-heap reservation");
 }
 static bool compressed_heap_request(size_t len)
 {
@@ -1550,6 +1554,17 @@ static void *b_mmap(void *addr, size_t len, int prot, int flags, int fd, long of
     void *r = refuse || (force_phantom && compressed_heap_request(len) && prot == 0 && (flags & 0x20) && !(flags & 0x10)) ? MAP_FAILED
             : shifted ? shifted_file_map(addr, len, prot_filter(prot, "mmap"), df, fd, off)
             : mmap(addr, len, prot_filter(prot, "mmap"), df, (flags & 0x20) ? -1 : fd, off);
+    if (r == MAP_FAILED && errno == ENOMEM && !refuse && !compressed_heap_request(len)) {
+        pthread_mutex_lock(&g_compressed_heap_lock);
+        bool had = g_compressed_heap != 0;
+        pthread_mutex_unlock(&g_compressed_heap_lock);
+        if (had) {
+            husk_release_unused_compressed_heap();
+            errno = 0;
+            r = shifted ? shifted_file_map(addr, len, prot_filter(prot, "mmap"), df, fd, off)
+                : mmap(addr, len, prot_filter(prot, "mmap"), df, (flags & 0x20) ? -1 : fd, off);
+        }
+    }
     if (r == MAP_FAILED && (errno == ENOMEM || force_phantom) && prot == 0 && (flags & 0x20) && !(flags & 0x10)) { r = phantom_reserve(len); if (r != MAP_FAILED) errno = 0; }
     TL_ERRNO_END();
     /* a file mapped executable (libffi's trampolines: its own library's code page, or a temporary file holding a copy): a phone

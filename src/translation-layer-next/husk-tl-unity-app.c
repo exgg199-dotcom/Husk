@@ -4,6 +4,7 @@
 #include "husk-console-host.h"
 
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -104,9 +105,24 @@ static struct sigaction g_prev[32];
  * the guest library and offset of the faulting instruction and of the code that called it. The app's
  * own crash handling (which keeps the log file) runs after.
  */
+static void *g_trap_bt[32];
+
 static void on_fatal(int sig, siginfo_t *info, void *uctx)
 {
     ucontext_t *uc = uctx;
+    if (sig == SIGTRAP && uc) {
+        uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+        if (pc > 0x100000000ull && (pc & 3) == 0) {
+            uint32_t insn = *(const uint32_t *)pc;
+            /* StikDebug's brk #0x69 and brk #0xf00d belong strictly to husk-ios-jit's trap guard. */
+            if (insn == 0xD4200D20u || insn == 0xD43E01A0u) {
+                if ((g_prev[sig].sa_flags & SA_SIGINFO) && g_prev[sig].sa_sigaction) {
+                    g_prev[sig].sa_sigaction(sig, info, uctx);
+                    return;
+                }
+            }
+        }
+    }
     char tn[40] = "", a[200], b[200], c[200];
     pthread_getname_np(pthread_self(), tn, sizeof(tn));
     where(a, sizeof(a), (uintptr_t)uc->uc_mcontext->__ss.__pc);
@@ -127,6 +143,13 @@ static void on_fatal(int sig, siginfo_t *info, void *uctx)
     for (int i = 0; i < 29; i += 4)
         tl_log_line("    x%d=%#llx x%d=%#llx x%d=%#llx x%d=%#llx", i, uc->uc_mcontext->__ss.__x[i], i + 1, uc->uc_mcontext->__ss.__x[i + 1],
                     i + 2, i + 2 < 29 ? uc->uc_mcontext->__ss.__x[i + 2] : 0ull, i + 3, i + 3 < 29 ? uc->uc_mcontext->__ss.__x[i + 3] : 0ull);
+    if (sig == SIGTRAP) {
+        int n = backtrace(g_trap_bt, 32);
+        if (n > 0) {
+            backtrace_symbols_fd(g_trap_bt, n, STDERR_FILENO);
+            if (tl_log_sink_fd >= 0) backtrace_symbols_fd(g_trap_bt, n, tl_log_sink_fd);
+        }
+    }
     if (g_prev[sig].sa_flags & SA_SIGINFO) {
         if (g_prev[sig].sa_sigaction) { g_prev[sig].sa_sigaction(sig, info, uctx); return; }
     } else if (g_prev[sig].sa_handler != SIG_DFL && g_prev[sig].sa_handler != SIG_IGN && g_prev[sig].sa_handler) {
@@ -146,7 +169,7 @@ static void install_crash_reporter(void)
     sa.sa_sigaction = on_fatal;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
-    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL };      /* not SIGTRAP: the app's brk guard owns it */
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, &g_prev[sigs[i]]);
 }
 
@@ -281,6 +304,32 @@ static void *java_boot(void *arg)
     return NULL;
 }
 
+static bool zip_has_compressed_heap_lib(const char *path)
+{
+    if (!path || !path[0]) return false;
+    tl_zip z; char err[160];
+    if (!tl_zip_open(&z, path, err, sizeof(err))) return false;
+    bool need = false;
+    for (size_t i = 0; i < z.count && !need; i++) {
+        const char *n = z.entries[i].name;
+        if (!n || strncmp(n, "lib/arm64-v8a/", 14) != 0) continue;
+        const char *base = n + 14;
+        if (strcmp(base, "libflutter.so") == 0 || strstr(base, "cocos2djs") != NULL
+            || strstr(base, "libv8") != NULL || strstr(base, "libj2v8") != NULL
+            || strcmp(base, "libnode.so") == 0)
+            need = true;
+    }
+    tl_zip_close(&z);
+    return need;
+}
+
+static bool apk_needs_compressed_heap(const char *apk, char extra[][1024], int nextra)
+{
+    if (zip_has_compressed_heap_lib(apk)) return true;
+    for (int i = 0; i < nextra; i++) if (zip_has_compressed_heap_lib(extra[i])) return true;
+    return false;
+}
+
 static void *launch_thread(void *arg)
 {
     (void)arg;
@@ -293,6 +342,15 @@ static void *launch_thread(void *arg)
     }
     install_crash_reporter();
     tl_hle_set_ca_bundle(A.ca);
+    /* JIT prewarming reserves an aligned 4 GiB compressed-heap cage for V8/Dart (PR #180).
+     * On sideloaded iPhones without extended-virtual-addressing (~8.5 GiB total VA), holding
+     * that unused 4 GiB starves Unity/WKWebView/thread allocations and causes immediate VA
+     * exhaustion. Keep it only for engines or APKs that actually carry V8 or Flutter/Dart. */
+    if (tl_mm_address_space_short()) {
+        bool keep_compressed = A.engine == ENGINE_FLUTTER || A.engine == ENGINE_GAMEACTIVITY || A.engine == ENGINE_COCOS
+                            || (A.engine == ENGINE_JAVA && apk_needs_compressed_heap(A.apk, A.extra, A.nextra));
+        if (!keep_compressed) husk_release_unused_compressed_heap();
+    }
 
     /* Controllers go to the engine that is running. (GameActivity registers its own as it starts.) */
     if (A.engine == ENGINE_UNITY) tl_unity_register_pad_sink();
