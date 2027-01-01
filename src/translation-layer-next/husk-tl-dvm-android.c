@@ -1095,8 +1095,34 @@ static bool pool_str(const uint8_t *pool, size_t sz, uint32_t idx, char *out, si
         snprintf(out, n, "%.*s", (int)len, (const char *)p);
     } else {
         size_t len = rd16le(p); p += 2;
+        if (len & 0x8000) { len = ((len & 0x7fff) << 16) | rd16le(p); p += 2; }
         size_t k = 0;
-        for (size_t i = 0; i < len && k + 1 < n; i++) { uint16_t c = rd16le(p + 2 * i); out[k++] = c < 0x80 ? (char)c : '?'; }
+        for (size_t i = 0; i < len && p + 2 * i + 2 <= pool + sz; i++) {
+            uint32_t c = rd16le(p + 2 * i);
+            if (c >= 0xD800 && c < 0xDC00 && i + 1 < len && p + 2 * (i + 1) + 2 <= pool + sz) {
+                uint32_t lo = rd16le(p + 2 * (i + 1));
+                if (lo >= 0xDC00 && lo < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); i++; }
+            }
+            if (c < 0x80) {
+                if (k + 1 >= n) break;
+                out[k++] = (char)c;
+            } else if (c < 0x800) {
+                if (k + 2 >= n) break;
+                out[k++] = (char)(0xC0 | (c >> 6));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                if (k + 3 >= n) break;
+                out[k++] = (char)(0xE0 | (c >> 12));
+                out[k++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            } else {
+                if (k + 4 >= n) break;
+                out[k++] = (char)(0xF0 | (c >> 18));
+                out[k++] = (char)(0x80 | ((c >> 12) & 0x3F));
+                out[k++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            }
+        }
         out[k] = 0;
     }
     return true;

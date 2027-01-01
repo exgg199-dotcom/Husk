@@ -1089,17 +1089,20 @@ typedef double (*gcall_d)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, 
 
 static void mangle(const char *s, char *out, size_t n, bool sig)
 {
+    int32_t len = 0;
+    uint16_t *u = utf8_to_u16(s, &len);
     size_t k = 0;
-    for (; *s && k + 7 < n; s++) {
-        unsigned char c = (unsigned char)*s;
+    for (int32_t i = 0; u && i < len && k + 7 < n; i++) {
+        uint16_t c = u[i];
         if (sig && c == ')') break;
         if (c == '/') out[k++] = '_';
         else if (c == '_') { out[k++] = '_'; out[k++] = '1'; }
         else if (c == ';') { out[k++] = '_'; out[k++] = '2'; }
         else if (c == '[') { out[k++] = '_'; out[k++] = '3'; }
         else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out[k++] = (char)c;
-        else k += (size_t)snprintf(out + k, n - k, "_0%04x", c);
+        else k += (size_t)snprintf(out + k, n - k, "_0%04x", (unsigned)c);
     }
+    free(u);
     out[k] = 0;
 }
 

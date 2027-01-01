@@ -798,7 +798,32 @@ static bool pool_string(const uint8_t *pool, size_t pool_size, uint32_t index, c
         size_t l = rd16(p); p += 2;
         if (l & 0x8000) { l = ((l & 0x7FFF) << 16) | rd16(p); p += 2; }
         size_t k = 0;
-        for (size_t i = 0; i < l && k + 1 < n; i++) out[k++] = (char)rd16(p + 2 * i);   /* package names are ASCII */
+        for (size_t i = 0; i < l && p + 2 * i + 2 <= pool + pool_size; i++) {
+            uint32_t c = rd16(p + 2 * i);
+            if (c >= 0xD800 && c < 0xDC00 && i + 1 < l && p + 2 * (i + 1) + 2 <= pool + pool_size) {
+                uint32_t lo = rd16(p + 2 * (i + 1));
+                if (lo >= 0xDC00 && lo < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); i++; }
+            }
+            if (c < 0x80) {
+                if (k + 1 >= n) break;
+                out[k++] = (char)c;
+            } else if (c < 0x800) {
+                if (k + 2 >= n) break;
+                out[k++] = (char)(0xC0 | (c >> 6));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                if (k + 3 >= n) break;
+                out[k++] = (char)(0xE0 | (c >> 12));
+                out[k++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            } else {
+                if (k + 4 >= n) break;
+                out[k++] = (char)(0xF0 | (c >> 18));
+                out[k++] = (char)(0x80 | ((c >> 12) & 0x3F));
+                out[k++] = (char)(0x80 | ((c >> 6) & 0x3F));
+                out[k++] = (char)(0x80 | (c & 0x3F));
+            }
+        }
         out[k] = 0;
     }
     return true;
